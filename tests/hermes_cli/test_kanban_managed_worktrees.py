@@ -48,10 +48,17 @@ def _remote_fixture(tmp_path: Path, *, branch: str) -> tuple[Path, Path, Path]:
 
 
 def _write_policy(home: Path, repo: Path, base: str) -> None:
+    _write_policy_entries(home, [(repo, base)])
+
+
+def _write_policy_entries(home: Path, entries: list[tuple[Path | str, object]]) -> None:
     home.joinpath("config.yaml").write_text(
         "kanban:\n"
         "  managed_worktree_bases:\n"
-        f"    {json.dumps(str(repo))}: {json.dumps(base)}\n",
+        + "".join(
+            f"    {json.dumps(str(repo))}: {json.dumps(base)}\n"
+            for repo, base in entries
+        ),
         encoding="utf-8",
     )
 
@@ -239,6 +246,182 @@ def test_invalid_managed_base_ref_fails_closed(tmp_path, monkeypatch):
         assert result.spawned == []
         assert calls == []
         assert not (local / ".worktrees" / task_id).exists()
+    finally:
+        conn.close()
+
+
+def test_case_only_policy_alias_matches_real_repository_identity(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    kb.init_db(db_path=home / "kanban.db")
+    _bare, seed, local = _remote_fixture(tmp_path, branch="staging")
+    _git(seed, "checkout", "staging")
+    (seed / "README.md").write_text("staging\n", encoding="utf-8")
+    _git(seed, "add", "README.md")
+    _git(seed, "commit", "-m", "staging")
+    _git(seed, "push", "origin", "staging")
+
+    case_alias = local.with_name(local.name.swapcase())
+    if not case_alias.exists() or not case_alias.samefile(local):
+        pytest.skip("requires a case-insensitive filesystem")
+    _write_policy(home, case_alias, "origin/staging")
+
+    conn = kb.connect(db_path=home / "kanban.db")
+    try:
+        task_id = _create_worktree_task(conn, local, branch="feature/case-alias")
+        calls: list = []
+        result = _dispatch(conn, spawn_calls=calls, monkeypatch=monkeypatch)
+        task = kb.get_task(conn, task_id)
+        staging_sha = _git(
+            local, "rev-parse", "refs/remotes/origin/staging"
+        ).stdout.strip()
+
+        assert result.spawned and calls
+        assert task.worktree_repository == str(local.resolve())
+        assert task.worktree_base_ref == "origin/staging"
+        assert task.worktree_base_sha == staging_sha
+        assert (
+            _git(
+                local / ".worktrees" / task_id,
+                "rev-parse",
+                "HEAD",
+            ).stdout.strip()
+            == staging_sha
+        )
+    finally:
+        conn.close()
+
+
+def test_symlink_aliases_with_same_base_are_accepted_once(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    kb.init_db(db_path=home / "kanban.db")
+    _bare, _seed, local = _remote_fixture(tmp_path, branch="main")
+    alias = tmp_path / "repo-link"
+    try:
+        alias.symlink_to(local, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    _write_policy_entries(
+        home,
+        [(local, "origin/main"), (alias, "origin/main")],
+    )
+
+    assert kb._managed_worktree_base(local) == ("origin", "main", "origin/main")
+
+    conn = kb.connect(db_path=home / "kanban.db")
+    try:
+        task_id = _create_worktree_task(conn, local, branch="feature/same-alias")
+        calls: list = []
+        result = _dispatch(conn, spawn_calls=calls, monkeypatch=monkeypatch)
+
+        assert result.spawned and calls
+        assert kb.get_task(conn, task_id).worktree_base_ref == "origin/main"
+    finally:
+        conn.close()
+
+
+def test_conflicting_repository_aliases_fail_closed_without_materialization(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    kb.init_db(db_path=home / "kanban.db")
+    _bare, _seed, local = _remote_fixture(tmp_path, branch="staging")
+    alias = tmp_path / "repo-link"
+    try:
+        alias.symlink_to(local, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    _write_policy_entries(
+        home,
+        [(local, "origin/main"), (alias, "origin/staging")],
+    )
+
+    conn = kb.connect(db_path=home / "kanban.db")
+    try:
+        task_id = _create_worktree_task(conn, local, branch="feature/conflict")
+        calls: list = []
+        result = _dispatch(conn, spawn_calls=calls, monkeypatch=monkeypatch)
+
+        assert result.spawned == []
+        assert calls == []
+        assert not (local / ".worktrees" / task_id).exists()
+        assert not _git(
+            local,
+            "show-ref",
+            "--verify",
+            "refs/heads/feature/conflict",
+            check=False,
+        ).stdout
+    finally:
+        conn.close()
+
+
+def test_malformed_case_alias_policy_fails_closed_without_head_fallback(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    kb.init_db(db_path=home / "kanban.db")
+    _bare, _seed, local = _remote_fixture(tmp_path, branch="main")
+    case_alias = local.with_name(local.name.swapcase())
+    if not case_alias.exists() or not case_alias.samefile(local):
+        pytest.skip("requires a case-insensitive filesystem")
+    _write_policy(home, case_alias, "origin")
+
+    conn = kb.connect(db_path=home / "kanban.db")
+    try:
+        task_id = _create_worktree_task(conn, local, branch="feature/malformed-alias")
+        calls: list = []
+        result = _dispatch(conn, spawn_calls=calls, monkeypatch=monkeypatch)
+
+        assert result.spawned == []
+        assert calls == []
+        assert not (local / ".worktrees" / task_id).exists()
+        assert not _git(
+            local,
+            "show-ref",
+            "--verify",
+            "refs/heads/feature/malformed-alias",
+            check=False,
+        ).stdout
+    finally:
+        conn.close()
+
+
+def test_unrelated_malformed_policy_does_not_break_managed_repository(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    kb.init_db(db_path=home / "kanban.db")
+    other_root = tmp_path / "other-fixture"
+    other_root.mkdir()
+    _bare, _seed, local = _remote_fixture(tmp_path, branch="main")
+    _other_bare, _other_seed, other = _remote_fixture(other_root, branch="main")
+    _write_policy_entries(
+        home,
+        [(other, "origin"), (local, "origin/main")],
+    )
+
+    conn = kb.connect(db_path=home / "kanban.db")
+    try:
+        task_id = _create_worktree_task(
+            conn, local, branch="feature/unrelated-malformed"
+        )
+        calls: list = []
+        result = _dispatch(conn, spawn_calls=calls, monkeypatch=monkeypatch)
+        task = kb.get_task(conn, task_id)
+
+        assert result.spawned and calls
+        assert task.worktree_base_ref == "origin/main"
+        assert task.worktree_base_sha
     finally:
         conn.close()
 

@@ -7775,6 +7775,19 @@ def _parse_managed_worktree_base(value: Any) -> tuple[str, str, str]:
     return remote, branch, value
 
 
+def _managed_worktree_root_matches(repo_root: Path, configured_root: Path) -> bool:
+    """Match policy roots by filesystem identity before string canonicalization."""
+    try:
+        if os.path.samefile(repo_root, configured_root):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return configured_root.resolve(strict=False) == repo_root.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _managed_worktree_base(repo_root: Path) -> Optional[tuple[str, str, str]]:
     """Return the configured base for ``repo_root``, if it is managed.
 
@@ -7795,16 +7808,23 @@ def _managed_worktree_base(repo_root: Path) -> Optional[tuple[str, str, str]]:
     if not isinstance(raw_policy, Mapping):
         raise ValueError("kanban.managed_worktree_bases must be a mapping")
     canonical_repo = repo_root.expanduser().resolve(strict=False)
-    match = None
+    matches: list[tuple[str, str, str]] = []
     for raw_root, raw_base in raw_policy.items():
         if not isinstance(raw_root, str) or not raw_root.strip():
             continue
         configured_root = Path(raw_root).expanduser()
         if not configured_root.is_absolute():
             continue
-        if configured_root.resolve(strict=False) == canonical_repo:
-            match = _parse_managed_worktree_base(raw_base)
-    return match
+        if _managed_worktree_root_matches(canonical_repo, configured_root):
+            matches.append(_parse_managed_worktree_base(raw_base))
+    if not matches:
+        return None
+    first = matches[0]
+    if any(candidate != first for candidate in matches[1:]):
+        raise ValueError(
+            f"conflicting managed worktree bases configured for repository {canonical_repo}"
+        )
+    return first
 
 
 def _fetch_managed_worktree_base(
