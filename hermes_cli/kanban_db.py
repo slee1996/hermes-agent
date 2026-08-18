@@ -1141,6 +1141,13 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    # Provenance for a Factory-managed worktree materialization. These are
+    # populated only after a configured remote-tracking base was fetched and
+    # resolved to a full commit SHA; generic/unmanaged worktrees leave them
+    # NULL.
+    worktree_repository: Optional[str] = None
+    worktree_base_ref: Optional[str] = None
+    worktree_base_sha: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1234,6 +1241,21 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            worktree_repository=(
+                row["worktree_repository"]
+                if "worktree_repository" in keys and row["worktree_repository"]
+                else None
+            ),
+            worktree_base_ref=(
+                row["worktree_base_ref"]
+                if "worktree_base_ref" in keys and row["worktree_base_ref"]
+                else None
+            ),
+            worktree_base_sha=(
+                row["worktree_base_sha"]
+                if "worktree_base_sha" in keys and row["worktree_base_sha"]
+                else None
             ),
         )
 
@@ -1422,7 +1444,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Provenance for a configured Factory-managed worktree base. NULL for
+    -- unmanaged worktrees and legacy rows.
+    worktree_repository  TEXT,
+    worktree_base_ref    TEXT,
+    worktree_base_sha    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2542,6 +2569,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "tasks", "branch_name", "branch_name TEXT")
     if "project_id" not in cols:
         _add_column_if_missing(conn, "tasks", "project_id", "project_id TEXT")
+    if "worktree_repository" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "worktree_repository", "worktree_repository TEXT"
+        )
+    if "worktree_base_ref" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "worktree_base_ref", "worktree_base_ref TEXT"
+        )
+    if "worktree_base_sha" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "worktree_base_sha", "worktree_base_sha TEXT"
+        )
     if "idempotency_key" not in cols:
         _add_column_if_missing(
             conn, "tasks", "idempotency_key", "idempotency_key TEXT"
@@ -3327,10 +3366,12 @@ def create_task(
                             workspace_kind = "worktree"
 
         if project_obj is None:
-            # A project id/slug that doesn't resolve must not crash task
-            # creation or persist a dangling reference — drop the link and
-            # create the task as an ordinary (scratch) task.
-            project_id = None
+            # A requested project is routing/security control data. Dropping it
+            # would silently downgrade a managed task to an unscoped scratch
+            # task, so fail closed instead of persisting a dangling reference.
+            raise ValueError(
+                f"project {project_id!r} could not be resolved; refusing to downgrade task"
+            )
         else:
             # Canonicalise (a slug may have been passed) and anchor the
             # worktree under the project's primary repo.
@@ -7710,6 +7751,202 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def _parse_managed_worktree_base(value: Any) -> tuple[str, str, str]:
+    """Parse an exact ``<remote>/<branch>`` managed-base contract."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(
+            "managed worktree base must be a non-empty exact '<remote>/<branch>' string"
+        )
+    remote, separator, branch = value.partition("/")
+    if (
+        not separator
+        or not remote
+        or not branch
+        or "/" in remote
+        or remote.startswith("-")
+        or any(char.isspace() for char in remote)
+        or branch.startswith("refs/")
+        or branch.startswith("-")
+        or any(char.isspace() for char in branch)
+    ):
+        raise ValueError(
+            f"invalid managed worktree base {value!r}; expected exact '<remote>/<branch>'"
+        )
+    return remote, branch, value
+
+
+def _managed_worktree_base(repo_root: Path) -> Optional[tuple[str, str, str]]:
+    """Return the configured base for ``repo_root``, if it is managed.
+
+    The policy is deliberately generic: repository roots and remote-tracking
+    refs come entirely from ``config.yaml``. A malformed matching entry is a
+    hard error rather than a reason to fall back to local ``HEAD``.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config()
+    except Exception as exc:
+        raise ValueError(f"unable to load managed worktree policy: {exc}") from exc
+    kanban_config = config.get("kanban", {}) if isinstance(config, dict) else {}
+    raw_policy = kanban_config.get("managed_worktree_bases", {})
+    if raw_policy is None:
+        return None
+    if not isinstance(raw_policy, Mapping):
+        raise ValueError("kanban.managed_worktree_bases must be a mapping")
+    canonical_repo = repo_root.expanduser().resolve(strict=False)
+    match = None
+    for raw_root, raw_base in raw_policy.items():
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            continue
+        configured_root = Path(raw_root).expanduser()
+        if not configured_root.is_absolute():
+            continue
+        if configured_root.resolve(strict=False) == canonical_repo:
+            match = _parse_managed_worktree_base(raw_base)
+    return match
+
+
+def _fetch_managed_worktree_base(
+    repo_root: Path, remote: str, branch: str
+) -> tuple[str, str]:
+    """Fetch and resolve one exact remote branch immediately before creation."""
+    branch_check = subprocess.run(
+        ["git", "-C", str(repo_root), "check-ref-format", "--branch", branch],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    if branch_check.returncode != 0:
+        detail = (branch_check.stderr or branch_check.stdout or "").strip()
+        raise RuntimeError(f"managed worktree branch {branch!r} is invalid: {detail}")
+    remote_check = subprocess.run(
+        ["git", "-C", str(repo_root), "remote", "get-url", remote],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    if remote_check.returncode != 0:
+        detail = (remote_check.stderr or remote_check.stdout or "").strip()
+        raise RuntimeError(f"managed worktree remote {remote!r} is unavailable: {detail}")
+    remote_ref = f"refs/remotes/{remote}/{branch}"
+    fetch = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "fetch",
+            "--no-tags",
+            remote,
+            f"refs/heads/{branch}:{remote_ref}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        check=False,
+    )
+    if fetch.returncode != 0:
+        detail = (fetch.stderr or fetch.stdout or "").strip()
+        raise RuntimeError(
+            f"managed worktree fetch failed for {remote}/{branch}: {detail}"
+        )
+    resolved = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{remote_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    sha = (resolved.stdout or "").strip()
+    if resolved.returncode != 0 or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        detail = (resolved.stderr or resolved.stdout or "").strip()
+        raise RuntimeError(
+            f"managed worktree remote-tracking ref {remote_ref!r} is unavailable: {detail}"
+        )
+    return f"{remote}/{branch}", sha.lower()
+
+
+def _ensure_managed_git_worktree(
+    repo_root: Path, target: Path, branch_name: str, base_sha: str
+) -> None:
+    """Create a new managed worktree at ``base_sha``; never reuse a branch."""
+    target = target.expanduser()
+    repo_common = _git_common_dir(repo_root)
+    if target.exists() and repo_common is not None:
+        target_common = _git_common_dir(target)
+        if target_common == repo_common:
+            actual_branch = _git_current_branch(target)
+            if actual_branch == branch_name:
+                return
+            raise RuntimeError(
+                f"managed worktree target {target} is already on branch "
+                f"{actual_branch or '<unknown>'}, expected {branch_name}"
+            )
+    if _git_branch_exists(repo_root, branch_name):
+        raise RuntimeError(
+            f"managed worktree branch {branch_name!r} already exists; refusing to move it"
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "worktree",
+            "add",
+            "-b",
+            branch_name,
+            str(target),
+            base_sha,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"managed git worktree add failed for {target} on branch {branch_name}: {detail}"
+        )
+
+
+def _ensure_task_worktree(repo_root: Path, target: Path, branch_name: str, task: Task) -> None:
+    """Materialize one task worktree under either managed or legacy policy."""
+    managed = _managed_worktree_base(repo_root)
+    if managed is None:
+        _ensure_git_worktree(repo_root, target, branch_name)
+        return
+    remote, branch, _base_ref = managed
+    target = target.expanduser()
+    repo_common = _git_common_dir(repo_root)
+    if target.exists() and repo_common is not None and _git_common_dir(target) == repo_common:
+        actual_branch = _git_current_branch(target)
+        if actual_branch == branch_name:
+            return
+        raise RuntimeError(
+            f"managed worktree target {target} is already on branch "
+            f"{actual_branch or '<unknown>'}, expected {branch_name}"
+        )
+    resolved_ref, base_sha = _fetch_managed_worktree_base(repo_root, remote, branch)
+    _ensure_managed_git_worktree(repo_root, target, branch_name, base_sha)
+    task.worktree_repository = str(repo_root.expanduser().resolve(strict=False))
+    task.worktree_base_ref = resolved_ref
+    task.worktree_base_sha = base_sha
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
@@ -7780,7 +8017,7 @@ def _resolve_worktree_workspace(
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
         target = repo_root / ".worktrees" / task.id
-        _ensure_git_worktree(repo_root, target, branch_name)
+        _ensure_task_worktree(repo_root, target, branch_name, task)
         return target, branch_name
 
     requested = Path(task.workspace_path).expanduser()
@@ -7806,7 +8043,7 @@ def _resolve_worktree_workspace(
         if fallback_root is not None:
             fallback = fallback_root / ".worktrees" / task.id
             if fallback.resolve(strict=False) != requested_resolved:
-                _ensure_git_worktree(fallback_root, fallback, branch_name)
+                _ensure_task_worktree(fallback_root, fallback, branch_name, task)
                 return fallback.resolve(strict=False), branch_name
         # No repo to anchor a fallback on (or the occupied path IS this
         # task's own canonical worktree): keep the legacy reuse rather
@@ -7816,7 +8053,7 @@ def _resolve_worktree_workspace(
     repo_root = _git_toplevel(requested)
     if repo_root is not None and requested_resolved == repo_root:
         target = repo_root / ".worktrees" / task.id
-        _ensure_git_worktree(repo_root, target, branch_name)
+        _ensure_task_worktree(repo_root, target, branch_name, task)
         return target, branch_name
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
@@ -7825,7 +8062,7 @@ def _resolve_worktree_workspace(
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
-    _ensure_git_worktree(repo_root, requested, branch_name)
+    _ensure_task_worktree(repo_root, requested, branch_name, task)
     return requested, branch_name
 
 
@@ -7908,6 +8145,29 @@ def set_branch_name(
         conn.execute(
             "UPDATE tasks SET branch_name = ? WHERE id = ?",
             (str(branch_name), task_id),
+        )
+
+
+def set_worktree_provenance(
+    conn: sqlite3.Connection,
+    task_id: str,
+    repository: str,
+    base_ref: str,
+    base_sha: str,
+) -> None:
+    """Persist bounded provenance for a managed worktree materialization."""
+    if not repository or not base_ref or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        raise ValueError("invalid managed worktree provenance")
+    with write_txn(conn):
+        conn.execute(
+            """
+            UPDATE tasks
+               SET worktree_repository = ?,
+                   worktree_base_ref = ?,
+                   worktree_base_sha = ?
+             WHERE id = ?
+            """,
+            (repository, base_ref, base_sha, task_id),
         )
 
 
@@ -10248,6 +10508,18 @@ def _dispatch_once_locked(
         set_workspace_path(conn, claimed.id, str(workspace))
         if claimed.workspace_kind == "worktree":
             set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+            if (
+                claimed.worktree_repository
+                and claimed.worktree_base_ref
+                and claimed.worktree_base_sha
+            ):
+                set_worktree_provenance(
+                    conn,
+                    claimed.id,
+                    claimed.worktree_repository,
+                    claimed.worktree_base_ref,
+                    claimed.worktree_base_sha,
+                )
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
         try:
@@ -10375,6 +10647,18 @@ def _dispatch_once_locked(
         set_workspace_path(conn, claimed.id, str(workspace))
         if claimed.workspace_kind == "worktree":
             set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+            if (
+                claimed.worktree_repository
+                and claimed.worktree_base_ref
+                and claimed.worktree_base_sha
+            ):
+                set_worktree_provenance(
+                    conn,
+                    claimed.id,
+                    claimed.worktree_repository,
+                    claimed.worktree_base_ref,
+                    claimed.worktree_base_sha,
+                )
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         # Force-load the sdlc-review skill for review agents — it carries
         # the review logic (AC verification, merge, etc.). The mandatory

@@ -795,13 +795,24 @@ All commands are also available as a slash command in the interactive CLI and in
 | `kanban.max_in_progress_per_profile` | unset (unlimited) | Per-profile variant of `max_in_progress` — caps how many tasks any single assignee profile may run concurrently. Useful when one profile is slow or rate-limited but others should keep flowing. Applies alongside the board-wide `max_in_progress`; both must allow a spawn for it to proceed. |
 | `kanban.auto_promote_children` | `true` | After `decompose_triage_task()` produces children with no parent-blocker dependencies, they're automatically promoted to `ready` so the dispatcher can pick them up. Set to `false` to require manual review — children stay in `todo` until you promote them. |
 | `kanban.default_workdir` | unset | Board-level default working directory applied to new tasks when neither `--workspace` nor the task itself overrides it. Per-task `workspace:` still wins. |
+| `kanban.managed_worktree_bases` | `{}` | Optional mapping from canonical repository roots to exact remote-tracking base refs. A matching new worktree fetches and pins to the configured `<remote>/<branch>` (for example `origin/staging`) instead of local `HEAD`; fetch/ref failures fail closed. Existing task worktrees are reused without moving them. |
 
 ```yaml
 kanban:
   max_in_progress: 2
   auto_promote_children: false
   default_workdir: ~/work/active-project
+  managed_worktree_bases:
+    /Users/me/src/waypoint-mono: origin/staging
+    /Users/me/src/waypoint-fan-graph: origin/main
 ```
+
+The repository keys are canonical absolute paths. The base value is an exact
+remote/branch contract, not a local branch name or a symbolic fallback. After
+materialization, the task stores the repository, base ref, and resolved commit
+SHA as bounded provenance. If a configured project cannot be resolved, task
+creation fails rather than silently downgrading the task to an unscoped
+workspace.
 
 ### Scheduled task starts (`scheduled_at`)
 
