@@ -2,9 +2,6 @@ from __future__ import annotations
 
 import subprocess
 
-import pytest
-
-
 def _make_task(kb, *, assignee: str):
     return kb.Task(
         id="t_spawn_tools",
@@ -182,35 +179,23 @@ def test_kanban_worker_continues_when_requested_skill_is_missing(
 
     import cli
 
+    class FinishedThread:
+        def join(self, timeout):
+            assert timeout == 120
+
     class FakeCLI:
         system_prompt = ""
         preloaded_skills = []
-        session_id = "test-session"
-
-        def __init__(self, **_kwargs):
-            pass
-
-        def show_banner(self):
-            pass
-
-        def show_tools(self):
-            pass
-
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_183e0d66")
-    monkeypatch.setattr(cli, "HermesCLI", FakeCLI)
-    monkeypatch.setattr(
-        cli,
-        "build_preloaded_skills_prompt",
-        lambda identifiers, task_id=None: ("", [], list(identifiers)),
-    )
-
-    with pytest.raises(SystemExit) as exc_info:
-        cli.main(
-            skills=["social-listening-operations"],
-            toolsets="terminal",
-            list_tools=True,
+        _preload_skills_thread = FinishedThread()
+        _preload_skills_error = None
+        _preload_skills_result = (
+            "",
+            [],
+            ["social-listening-operations"],
         )
 
-    assert exc_info.value.code == 0
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_183e0d66")
+    getattr(cli.HermesCLI, "finalize_preloaded_skills")(FakeCLI())
+
     assert "social-listening-operations" in caplog.text
     assert "built-in Kanban worker guidance" in caplog.text
