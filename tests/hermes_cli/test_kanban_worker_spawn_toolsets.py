@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
+
 
 def _make_task(kb, *, assignee: str):
     return kb.Task(
@@ -161,3 +163,54 @@ toolsets:
     assert "web" in resolved
     assert "kanban" in resolved  # recovered worker lifecycle surface
     assert resolved != ["kanban"]
+
+
+def test_kanban_worker_continues_when_requested_skill_is_missing(
+    monkeypatch, tmp_path, caplog
+):
+    """A stale task skill must not abort socalfrank before its first turn.
+
+    The dispatcher can outlive profile skill changes. A task that names a
+    skill no longer installed in the assignee profile should still reach the
+    worker startup path; Kanban lifecycle guidance is injected independently
+    of preloaded skills.
+    """
+    profile_home = tmp_path / ".hermes" / "profiles" / "socalfrank"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setenv("HERMES_PROFILE", "socalfrank")
+
+    import cli
+
+    class FakeCLI:
+        system_prompt = ""
+        preloaded_skills = []
+        session_id = "test-session"
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def show_banner(self):
+            pass
+
+        def show_tools(self):
+            pass
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_183e0d66")
+    monkeypatch.setattr(cli, "HermesCLI", FakeCLI)
+    monkeypatch.setattr(
+        cli,
+        "build_preloaded_skills_prompt",
+        lambda identifiers, task_id=None: ("", [], list(identifiers)),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            skills=["social-listening-operations"],
+            toolsets="terminal",
+            list_tools=True,
+        )
+
+    assert exc_info.value.code == 0
+    assert "social-listening-operations" in caplog.text
+    assert "built-in Kanban worker guidance" in caplog.text
