@@ -2557,6 +2557,12 @@ DEFAULT_CONFIG = {
         # assignee to any installed profile. When unset, falls back to the
         # default profile. A task never ends up with assignee=None.
         "default_assignee": "",
+        # Optional exact base policy for Factory-managed project worktrees.
+        # Keys are canonical repository roots and values are exact
+        # ``<remote>/<branch>`` contracts (for example ``origin/staging``).
+        # Empty by default so ordinary Kanban worktrees preserve their
+        # historical HEAD-based behavior.
+        "managed_worktree_bases": {},
         # Global concurrency cap (#33488): when set to a positive int, the
         # HOST never has more than N tasks in 'running' at once — counted
         # across every active board and across both the ready and review
