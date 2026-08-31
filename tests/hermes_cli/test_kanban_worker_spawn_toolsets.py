@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import subprocess
 
-
 def _make_task(kb, *, assignee: str):
     return kb.Task(
         id="t_spawn_tools",
@@ -161,3 +160,42 @@ toolsets:
     assert "web" in resolved
     assert "kanban" in resolved  # recovered worker lifecycle surface
     assert resolved != ["kanban"]
+
+
+def test_kanban_worker_continues_when_requested_skill_is_missing(
+    monkeypatch, tmp_path, caplog
+):
+    """A stale task skill must not abort socalfrank before its first turn.
+
+    The dispatcher can outlive profile skill changes. A task that names a
+    skill no longer installed in the assignee profile should still reach the
+    worker startup path; Kanban lifecycle guidance is injected independently
+    of preloaded skills.
+    """
+    profile_home = tmp_path / ".hermes" / "profiles" / "socalfrank"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setenv("HERMES_PROFILE", "socalfrank")
+
+    import cli
+
+    class FinishedThread:
+        def join(self, timeout):
+            assert timeout == 120
+
+    class FakeCLI:
+        system_prompt = ""
+        preloaded_skills = []
+        _preload_skills_thread = FinishedThread()
+        _preload_skills_error = None
+        _preload_skills_result = (
+            "",
+            [],
+            ["social-listening-operations"],
+        )
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_183e0d66")
+    getattr(cli.HermesCLI, "finalize_preloaded_skills")(FakeCLI())
+
+    assert "social-listening-operations" in caplog.text
+    assert "built-in Kanban worker guidance" in caplog.text

@@ -8208,6 +8208,17 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                     missing_display,
                     ", ".join(loaded_skills),
                 )
+            elif os.environ.get("HERMES_KANBAN_TASK"):
+                # A dispatcher may outlive an assignee profile's skill
+                # inventory. Do not abort the worker before its first turn
+                # when every task-pinned skill is stale or unavailable:
+                # Kanban lifecycle guidance is injected independently of
+                # preloaded skills, and the task body remains available.
+                logger.warning(
+                    "Unknown skill(s) requested, skipping: %s. "
+                    "Continuing with built-in Kanban worker guidance.",
+                    missing_display,
+                )
             else:
                 raise ValueError(f"Unknown skill(s): {missing_display}")
         if skills_prompt:
