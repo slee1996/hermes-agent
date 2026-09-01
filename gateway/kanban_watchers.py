@@ -21,6 +21,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.i18n import t
+from hermes_cli.kanban_notifications import (
+    coalesce_notification_events,
+    format_gave_up_notification,
+)
 
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
@@ -47,6 +51,21 @@ def _safe_review_reason(value: Any, limit: int = 160) -> str:
     if len(reason) > limit:
         reason = reason[: limit - 1].rstrip() + "…"
     return reason
+
+
+def _format_gave_up_message(
+    board_tag: str,
+    assignee_tag: str,
+    task_id: str,
+    payload: Optional[dict[str, Any]],
+) -> str:
+    """Compatibility wrapper for the shared Kanban notifier formatter."""
+    return format_gave_up_notification(
+        board_tag,
+        assignee_tag,
+        task_id,
+        payload,
+    )
 
 
 def _resolve_auto_decompose_settings(
@@ -571,7 +590,8 @@ class GatewayKanbanWatchersMixin:
                     # exists on the board.
                     wake_handoff = ""
                     wake_review_detail = ""
-                    for ev in d["events"]:
+                    notification_events = coalesce_notification_events(d["events"])
+                    for ev in notification_events:
                         kind = ev.kind
                         # Identity prefix: attribute terminal pings to the
                         # worker that did the work. Makes fleets (where one
@@ -608,12 +628,11 @@ class GatewayKanbanWatchersMixin:
                                 reason = f": {str(ev.payload['reason'])[:160]}"
                             msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked{reason}"
                         elif kind == "gave_up":
-                            err = ""
-                            if ev.payload and ev.payload.get("error"):
-                                err = f"\n{str(ev.payload['error'])[:200]}"
-                            msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} gave up "
-                                f"after repeated spawn failures{err}"
+                            msg = _format_gave_up_message(
+                                board_tag,
+                                tag,
+                                sub["task_id"],
+                                ev.payload,
                             )
                         elif kind == "crashed":
                             msg = (
@@ -845,7 +864,7 @@ class GatewayKanbanWatchersMixin:
                             "block_loop_detected",
                         )
                         _wake_kinds = (
-                            {ev.kind for ev in d["events"] if ev.kind in _WAKE_KINDS}
+                            {ev.kind for ev in notification_events if ev.kind in _WAKE_KINDS}
                             if wake_agent
                             else set()
                         )
